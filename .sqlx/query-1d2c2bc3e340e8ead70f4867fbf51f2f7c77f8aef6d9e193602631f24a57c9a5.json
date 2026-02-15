@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE attempts SET state = $1, south_correlation_id = $2, held_at = NOW(), \n               timeout_at = NOW() + INTERVAL '15 minutes', version = version + 1 \n               WHERE id = $3 AND version = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        {
+          "Custom": {
+            "name": "attempt_state",
+            "kind": {
+              "Enum": [
+                "Draft",
+                "Created",
+                "Processing",
+                "Held",
+                "Completed",
+                "Rejected",
+                "Failed",
+                "Cancelled"
+              ]
+            }
+          }
+        },
+        "Text",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1d2c2bc3e340e8ead70f4867fbf51f2f7c77f8aef6d9e193602631f24a57c9a5"
+}

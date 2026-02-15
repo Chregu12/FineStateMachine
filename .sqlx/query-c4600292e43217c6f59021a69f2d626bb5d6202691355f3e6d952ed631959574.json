@@ -1,0 +1,56 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, state as \"state: AttemptState\", version, south_correlation_id \n               FROM attempts WHERE south_correlation_id = $1 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "state: AttemptState",
+        "type_info": {
+          "Custom": {
+            "name": "attempt_state",
+            "kind": {
+              "Enum": [
+                "Draft",
+                "Created",
+                "Processing",
+                "Held",
+                "Completed",
+                "Rejected",
+                "Failed",
+                "Cancelled"
+              ]
+            }
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "version",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 3,
+        "name": "south_correlation_id",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "c4600292e43217c6f59021a69f2d626bb5d6202691355f3e6d952ed631959574"
+}

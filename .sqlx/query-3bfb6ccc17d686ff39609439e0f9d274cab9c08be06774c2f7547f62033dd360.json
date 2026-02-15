@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE attempts SET state = $1, payload_snapshot = $2, payload_draft = NULL, \n               submitted_at = NOW(), version = version + 1 \n               WHERE id = $3 AND version = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        {
+          "Custom": {
+            "name": "attempt_state",
+            "kind": {
+              "Enum": [
+                "Draft",
+                "Created",
+                "Processing",
+                "Held",
+                "Completed",
+                "Rejected",
+                "Failed",
+                "Cancelled"
+              ]
+            }
+          }
+        },
+        "Jsonb",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3bfb6ccc17d686ff39609439e0f9d274cab9c08be06774c2f7547f62033dd360"
+}
