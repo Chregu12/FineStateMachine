@@ -170,7 +170,7 @@ async fn login(
 }
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let cookie = state.sessions.remove(&headers);
+    let cookie = state.sessions.remove(&headers, state.home());
     (
         [(header::SET_COOKIE, cookie)],
         Json(json!({ "status": "logged_out" })),

@@ -16,7 +16,7 @@ retention:                      # a duration such as 30d, or off
   requests: 30d                 # how long a repeated request_id is recognized
 
 auth:
-  mode: open                    # DEMATO_AUTH_MODE: open | local | ldap_bind | trusted_headers
+  mode: open                    # DEMATO_AUTH_MODE: open | local | trusted_headers | a registered login
   # file: auth.yaml             # DEMATO_AUTH_FILE
 
 session:

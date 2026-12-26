@@ -241,6 +241,7 @@ async fn main() -> anyhow::Result<()> {
         .field_check("email", email)
         .effect("charge_card", charge_card)
         .target("audit", audit)
+        .login("company", company)
         .run()
         .await
 }
@@ -269,10 +270,18 @@ the start.
 | `field_check` | validates a field value | in the transaction |
 | `effect` | calls other systems; the result is the next event | after the commit |
 | `target` | receives change events, e.g. for a message broker | after the commit |
+| `login` | checks name and password, returns the roles; used by `auth.mode: company` | at login |
 
 Functions in the transaction must be fast and must not touch the outside world:
 they may run although the event is refused later, and guards also run when the UI
 asks which events are possible.
+
+### Embedding
+
+Another axum application can contain the state machines instead of running a
+second server: `Fsm::start` returns a `Service` with `router("/fsm")` for API and
+UI, `client(actor)` for use from Rust and `shutdown()`. Example and rules are in
+[the guide](src/guide.md#embed-in-another-application).
 
 ### Effects
 
@@ -403,9 +412,10 @@ variables override it. See the comments in [fsm.yaml](fsm.yaml).
 
 - `open`: everyone is admin; refused on non-loopback addresses.
 - `local`: accounts with Argon2id hashes, see [auth.example.yaml](auth.example.yaml).
-- `ldap_bind`: direct bind, groups mapped to roles.
 - `trusted_headers`: a reverse proxy sends `x-demato-user`, `x-demato-roles` and
-  `x-demato-proxy-secret`.
+  `x-demato-proxy-secret`. For single sign-on, e.g. with oauth2-proxy or Authelia.
+- any other name: a login your project registers with `Fsm::login`, e.g. for a
+  company directory. See [the guide](src/guide.md#own-login).
 
 Every authenticated user can read all instances. Five failed logins lock a
 username for five minutes.
@@ -481,6 +491,7 @@ Without `TEST_DATABASE_URL` and `TEST_REDIS_URL` the tests need `initdb` and
 | `definition` | YAML format and validation |
 | `engine` | transitions, guards, actions, rollup, timeouts (no I/O) |
 | `extension`, `app` | registered functions, `Fsm` builder and commands |
+| `service`, `client` | embedding in another application, access from Rust |
 | `effects`, `cache` | runs effects, HTTP effects, results in Redis |
 | `console` | commands |
 | `scenario` | runs the `tests` of the definitions |

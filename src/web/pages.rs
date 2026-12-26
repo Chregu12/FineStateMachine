@@ -42,7 +42,7 @@ async fn style() -> impl IntoResponse {
     )
 }
 
-fn layout(user: Option<&AuthenticatedUser>, body: Html) -> Html {
+fn layout(state: &AppState, user: Option<&AuthenticatedUser>, body: Html) -> Html {
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -50,17 +50,17 @@ fn layout(user: Option<&AuthenticatedUser>, body: Html) -> Html {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { "FineStateMachine" }
-                link rel="stylesheet" href="/style.css";
+                link rel="stylesheet" href={ (state.base) "/style.css" };
             }
             body {
                 div.shell {
                     @if let Some(user) = user {
                         nav.status-line {
-                            a.action-button href="/" { "Overview" }
+                            a.action-button href=(state.home()) { "Overview" }
                             span.badge { (user.display_name.as_deref().unwrap_or(&user.username)) }
                             span.badge { (user.roles.join(", ")) }
                             @if user.provider != "open" {
-                                form method="post" action="/logout" { button.action-button { "Log out" } }
+                                form method="post" action={ (state.base) "/logout" } { button.action-button { "Log out" } }
                             }
                         }
                     }
@@ -71,13 +71,14 @@ fn layout(user: Option<&AuthenticatedUser>, body: Html) -> Html {
     }
 }
 
-fn login_form(message: Option<&str>) -> Html {
+fn login_form(state: &AppState, message: Option<&str>) -> Html {
     layout(
+        state,
         None,
         html! {
             section.hero {
                 h1 { "FineStateMachine" }
-                form.panel method="post" action="/login" {
+                form.panel method="post" action={ (state.base) "/login" } {
                     @if let Some(message) = message { p.error { (message) } }
                     input.search type="text" name="username" placeholder="Username"
                         autocomplete="username" required;
@@ -92,9 +93,9 @@ fn login_form(message: Option<&str>) -> Html {
 
 async fn login_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if state.identify(&headers).await.is_ok() {
-        return Redirect::to("/").into_response();
+        return Redirect::to(state.home()).into_response();
     }
-    login_form(None).into_response()
+    login_form(&state, None).into_response()
 }
 
 #[derive(Deserialize)]
@@ -105,27 +106,37 @@ struct Credentials {
 
 async fn login(State(state): State<AppState>, Form(form): Form<Credentials>) -> Response {
     match state.login(form.username, form.password).await {
-        Ok((_, cookie)) => ([(header::SET_COOKIE, cookie)], Redirect::to("/")).into_response(),
-        Err(error) => (StatusCode::UNAUTHORIZED, login_form(Some(&error.message))).into_response(),
+        Ok((_, cookie)) => {
+            ([(header::SET_COOKIE, cookie)], Redirect::to(state.home())).into_response()
+        }
+        Err(error) => (
+            StatusCode::UNAUTHORIZED,
+            login_form(&state, Some(&error.message)),
+        )
+            .into_response(),
     }
 }
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let cookie = state.sessions.remove(&headers);
-    ([(header::SET_COOKIE, cookie)], Redirect::to("/login")).into_response()
+    let cookie = state.sessions.remove(&headers, state.home());
+    (
+        [(header::SET_COOKIE, cookie)],
+        Redirect::to(&format!("{}/login", state.base)),
+    )
+        .into_response()
 }
 
 async fn require(state: &AppState, headers: &HeaderMap) -> Result<AuthenticatedUser, Response> {
     state
         .identify(headers)
         .await
-        .map_err(|_| Redirect::to("/login").into_response())
+        .map_err(|_| Redirect::to(&format!("{}/login", state.base)).into_response())
 }
 
-fn failed(user: &AuthenticatedUser, error: &engine::Error) -> Response {
+fn failed(state: &AppState, user: &AuthenticatedUser, error: &engine::Error) -> Response {
     let (status, message) = classify(error);
     let body = html! { section.panel { p.error { (message) } } };
-    (status, layout(Some(user), body)).into_response()
+    (status, layout(state, Some(user), body)).into_response()
 }
 
 fn time(value: &DateTime<Utc>) -> String {
@@ -166,7 +177,7 @@ fn instance_rows(state: &AppState, instances: &[Instance]) -> Html {
             div.event-row {
                 (state_badge(state.registry.get(&i.machine), &i.state)) " "
                 span.badge { (i.machine) } " "
-                a href={ "/instances/" (i.id) } { strong { (label(state.registry.get(&i.machine), i)) } } " "
+                a href={ (state.base) "/instances/" (i.id) } { strong { (label(state.registry.get(&i.machine), i)) } } " "
                 span.small { (time(&i.updated_at)) }
             }
         }
@@ -193,7 +204,7 @@ async fn index(State(state): State<AppState>, headers: HeaderMap) -> Response {
     .await;
     let (counts, outbox, recent) = match loaded {
         Ok(loaded) => loaded,
-        Err(error) => return failed(&user, &error),
+        Err(error) => return failed(&state, &user, &error),
     };
 
     let body = html! {
@@ -205,7 +216,7 @@ async fn index(State(state): State<AppState>, headers: HeaderMap) -> Response {
                     " published, " (outbox.dead) " dead"
                 }
                 @if outbox.dead > 0 && actor(&user).may(&[]) {
-                    form method="post" action="/ui/outbox/requeue" {
+                    form method="post" action={ (state.base) "/ui/outbox/requeue" } {
                         button.action-button { "Deliver dead events again" }
                     }
                 }
@@ -218,7 +229,7 @@ async fn index(State(state): State<AppState>, headers: HeaderMap) -> Response {
                 h2 { "Machines" }
                 @for machine in state.registry.iter() {
                     div.event-row {
-                        a href={ "/machines/" (machine.machine) } { strong { (machine.title()) } }
+                        a href={ (state.base) "/machines/" (machine.machine) } { strong { (machine.title()) } }
                         div {
                             @for count in counts.iter().filter(|c| c.machine == machine.machine) {
                                 (state_badge(Some(machine), &count.state)) " " (count.count) " "
@@ -233,7 +244,7 @@ async fn index(State(state): State<AppState>, headers: HeaderMap) -> Response {
             }
         }
     };
-    layout(Some(&user), body).into_response()
+    layout(&state, Some(&user), body).into_response()
 }
 
 async fn requeue(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -242,11 +253,15 @@ async fn requeue(State(state): State<AppState>, headers: HeaderMap) -> Response 
         Err(response) => return response,
     };
     if !actor(&user).may(&[]) {
-        return failed(&user, &engine::Error::Forbidden("only admin".to_string()));
+        return failed(
+            &state,
+            &user,
+            &engine::Error::Forbidden("only admin".to_string()),
+        );
     }
     match state.store.requeue_dead_letters().await {
-        Ok(_) => Redirect::to("/").into_response(),
-        Err(error) => failed(&user, &error),
+        Ok(_) => Redirect::to(state.home()).into_response(),
+        Err(error) => failed(&state, &user, &error),
     }
 }
 
@@ -284,7 +299,7 @@ fn field_inputs(definition: &Machine, names: &[&str], required: &[&str]) -> Html
     }
 }
 
-fn create_form(definition: &Machine, parent: Option<Uuid>) -> Html {
+fn create_form(state: &AppState, definition: &Machine, parent: Option<Uuid>) -> Html {
     let names: Vec<&str> = definition
         .fields
         .iter()
@@ -292,7 +307,7 @@ fn create_form(definition: &Machine, parent: Option<Uuid>) -> Html {
         .map(|(name, _)| name.as_str())
         .collect();
     html! {
-        form.toolbar method="post" action="/ui/create" {
+        form.toolbar method="post" action={ (state.base) "/ui/create" } {
             input type="hidden" name="request_id" value=(Uuid::new_v4());
             input type="hidden" name="machine" value=(definition.machine);
             @if let Some(parent) = parent { input type="hidden" name="parent" value=(parent); }
@@ -322,6 +337,7 @@ async fn machine_page(
     };
     let Some(definition) = state.registry.get(&name) else {
         return failed(
+            &state,
             &user,
             &engine::Error::NotFound(format!("machine `{name}` not found")),
         );
@@ -336,7 +352,7 @@ async fn machine_page(
     };
     let instances = match state.store.list(&filter).await {
         Ok(instances) => instances,
-        Err(error) => return failed(&user, &error),
+        Err(error) => return failed(&state, &user, &error),
     };
     let state_query = filter.state.clone().unwrap_or_default();
 
@@ -345,7 +361,7 @@ async fn machine_page(
             h1 { (definition.title()) }
             p.small { "Initial state: " (definition.initial) }
             @if actor(&user).may(&definition.create_roles) {
-                (create_form(definition, None))
+                (create_form(&state, definition, None))
             }
         }
         div.layout {
@@ -360,18 +376,18 @@ async fn machine_page(
                     }
                 }
                 div.status-line {
-                    a.action-button href={ "/machines/" (name) } { "all" }
+                    a.action-button href={ (state.base) "/machines/" (name) } { "all" }
                     @for s in definition.states.keys() {
-                        a.action-button href={ "/machines/" (name) "?state=" (s) } { (s) }
+                        a.action-button href={ (state.base) "/machines/" (name) "?state=" (s) } { (s) }
                     }
                 }
                 (instance_rows(&state, &instances))
                 @if page.offset > 0 {
-                    a.action-button href={ "/machines/" (name) "?state=" (state_query)
+                    a.action-button href={ (state.base) "/machines/" (name) "?state=" (state_query)
                         "&offset=" ((page.offset - PAGE_SIZE).max(0)) } { "Newer" }
                 }
                 @if instances.len() as i64 == PAGE_SIZE {
-                    a.action-button href={ "/machines/" (name) "?state=" (state_query)
+                    a.action-button href={ (state.base) "/machines/" (name) "?state=" (state_query)
                         "&offset=" (page.offset + PAGE_SIZE) } { "Older" }
                 }
             }
@@ -410,13 +426,13 @@ async fn machine_page(
             }
         }
     };
-    layout(Some(&user), body).into_response()
+    layout(&state, Some(&user), body).into_response()
 }
 
-fn event_form(definition: &Machine, instance: &Instance, offer: &Offer) -> Html {
+fn event_form(state: &AppState, definition: &Machine, instance: &Instance, offer: &Offer) -> Html {
     html! {
         form.toolbar method="post"
-            action={ "/ui/instances/" (instance.id) "/events/" (offer.event) } {
+            action={ (state.base) "/ui/instances/" (instance.id) "/events/" (offer.event) } {
             input type="hidden" name="request_id" value=(Uuid::new_v4());
             input type="hidden" name="expected_version" value=(instance.version);
             (field_inputs(definition, &offer.data, &offer.require))
@@ -448,7 +464,7 @@ fn tree_node(state: &AppState, actor: &Actor, tree: &[Instance], node: &Instance
             div.order-head {
                 div {
                     span.badge { (node.machine) } " "
-                    a href={ "/instances/" (node.id) } { strong { (label(definition, node)) } }
+                    a href={ (state.base) "/instances/" (node.id) } { strong { (label(definition, node)) } }
                     div.mono { (node.id) " · version " (node.version) }
                 }
                 (state_badge(definition, &node.state))
@@ -460,14 +476,14 @@ fn tree_node(state: &AppState, actor: &Actor, tree: &[Instance], node: &Instance
             @if let Some(definition) = definition {
                 div.action-bar {
                     @for offer in engine::available(&state.registry, node, actor) {
-                        (event_form(definition, node, &offer))
+                        (event_form(state, definition, node, &offer))
                     }
                 }
             }
             @if !addable.is_empty() {
                 details {
                     summary { "Add child" }
-                    @for child in addable { (create_form(child, Some(node.id))) }
+                    @for child in addable { (create_form(state, child, Some(node.id))) }
                 }
             }
             @for child in tree.iter().filter(|i| i.parent_id == Some(node.id)) {
@@ -488,13 +504,13 @@ async fn instance_page(
     };
     let detail = match state.store.detail(id).await {
         Ok(detail) => detail,
-        Err(error) => return failed(&user, &error),
+        Err(error) => return failed(&state, &user, &error),
     };
     let body = html! {
         div.layout {
             section.panel {
                 @if let Some(parent) = detail.instance.parent_id {
-                    a.action-button href={ "/instances/" (parent) } { "Parent" }
+                    a.action-button href={ (state.base) "/instances/" (parent) } { "Parent" }
                 }
                 (tree_node(&state, &actor(&user), &detail.tree, &detail.instance))
             }
@@ -514,7 +530,7 @@ async fn instance_page(
             }
         }
     };
-    layout(Some(&user), body).into_response()
+    layout(&state, Some(&user), body).into_response()
 }
 
 /// Turns the `f.<name>` form fields into typed values; empty ones are left out.
@@ -561,7 +577,7 @@ async fn run_command(
         .store
         .write(&state.registry, request_id, command, &actor(user))
         .await?;
-    Ok(Redirect::to(&format!("/instances/{id}")).into_response())
+    Ok(Redirect::to(&format!("{}/instances/{id}", state.base)).into_response())
 }
 
 async fn create(
@@ -590,7 +606,7 @@ async fn create(
         run_command(&state, &user, &form, command).await
     }
     .await;
-    result.unwrap_or_else(|error| failed(&user, &error))
+    result.unwrap_or_else(|error| failed(&state, &user, &error))
 }
 
 async fn send_event(
@@ -620,5 +636,5 @@ async fn send_event(
         run_command(&state, &user, &form, command).await
     }
     .await;
-    result.unwrap_or_else(|error| failed(&user, &error))
+    result.unwrap_or_else(|error| failed(&state, &user, &error))
 }

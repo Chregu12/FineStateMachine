@@ -12,6 +12,7 @@ Choose your task:
 | use a running server | [Use the API](#use-the-api) |
 | define or change a workflow | [Define a machine](#define-a-machine) |
 | add your own functions | [Extend with code](#extend-with-code) |
+| use it inside another Rust application | [Embed](#embed-in-another-application) |
 | run or operate the server | [Commands](#commands) |
 
 ## Rules that always apply
@@ -210,9 +211,71 @@ async fn main() -> anyhow::Result<()> {
 | check a field (`check: name`) | `Fsm::field_check` | no, runs in the transaction |
 | call another system and react to the result | `Fsm::effect` | yes, after the commit |
 | be told about changes (`notify: [name]`) | `Fsm::target` | yes, after the commit |
+| check name and password (`auth.mode: name`) | `Fsm::login` | yes |
 
 Effects can also be HTTP services in any language: `effects` in `fsm.yaml`. A
 complete project is in `examples/shop`.
+
+### Own login
+
+Built in are `open`, `local` (accounts in `auth.yaml`) and `trusted_headers` (a
+reverse proxy or your application has authenticated the user). For anything else,
+such as a company directory, register a login and set `auth.mode: company`:
+
+```rust,no_run
+use finestatemachine::{AuthenticatedUser, Fsm, LoginRequest};
+
+/// `None` = wrong name or password; an error is logged and refuses the login.
+async fn company(login: LoginRequest) -> anyhow::Result<Option<AuthenticatedUser>> {
+    // Ask your directory here.
+    let known = login.username == "alice" && login.password == "wonderland";
+    Ok(known.then(|| AuthenticatedUser::new("alice", ["operator"])))
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    Fsm::new().login("company", company).run().await
+}
+```
+
+Sessions, the lock after failed attempts and the role checks stay the same.
+
+## Embed in another application
+
+`Fsm::start` does the same as `Fsm::run` without a server of its own. Your
+application (axum 0.8) mounts API and UI below a path and uses a `Client` in its
+own code. Settings come from `fsm.yaml` and the environment as usual.
+
+```rust,no_run
+use finestatemachine::{engine::Actor, Fsm};
+use serde_json::json;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let fsm = Fsm::new().start().await?; // register functions before `start`
+    let app = axum::Router::new()
+        .route("/", axum::routing::get(|| async { "my application" }))
+        .merge(fsm.router("/fsm")?);
+
+    // The application decides who acts; the machine checks the roles.
+    let client = fsm.client(Actor { name: "shop".into(), roles: vec!["operator".into()] });
+    let ticket = client.create("ticket", json!({ "subject": "Printer", "number": "T-1" })).await?;
+    client.fire(ticket.instance.id, "start", json!({ "estimate_hours": 3 })).await?;
+    client.fire_by_key("ticket", "T-1", "close", json!({ "reason": "solved" })).await?;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
+    axum::serve(listener, app).await?;
+    fsm.shutdown().await // lets running effects finish
+}
+```
+
+- `router` refuses the auth mode `open`. If the application has its own login,
+  use `trusted_headers` and set the headers in a middleware that also removes
+  the ones a client sent.
+- Sharing a database: create a schema and append
+  `?options=-csearch_path%3Dfsm` to `DATABASE_URL`, so that the tables do not
+  collide with those of the application.
+- `Client::write` with a `request_id` you keep makes a repeated call harmless.
 
 ## Commands
 

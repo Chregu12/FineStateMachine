@@ -34,7 +34,7 @@ impl SessionStore {
     }
 
     /// Creates a session and returns the `Set-Cookie` value.
-    pub fn create(&self, user: AuthenticatedUser) -> String {
+    pub fn create(&self, user: AuthenticatedUser, path: &str) -> String {
         let token = Uuid::new_v4().to_string();
         let now = Utc::now();
         let mut sessions = lock(&self.sessions);
@@ -43,7 +43,7 @@ impl SessionStore {
             token.clone(),
             (user, now + Duration::minutes(self.ttl_minutes)),
         );
-        self.cookie(&token, self.ttl_minutes * 60)
+        self.cookie(&token, path, self.ttl_minutes * 60)
     }
 
     pub fn resolve(&self, headers: &HeaderMap) -> Option<AuthenticatedUser> {
@@ -60,16 +60,18 @@ impl SessionStore {
     }
 
     /// Ends the session and returns the `Set-Cookie` value that clears it.
-    pub fn remove(&self, headers: &HeaderMap) -> String {
+    pub fn remove(&self, headers: &HeaderMap, path: &str) -> String {
         if let Some(token) = parse_cookie(&super::header_map(headers), COOKIE) {
             lock(&self.sessions).remove(&token);
         }
-        self.cookie("", 0)
+        self.cookie("", path, 0)
     }
 
-    fn cookie(&self, token: &str, max_age: i64) -> String {
+    fn cookie(&self, token: &str, path: &str, max_age: i64) -> String {
         let secure = if self.secure { "; Secure" } else { "" };
-        format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict{secure}; Max-Age={max_age}")
+        format!(
+            "{COOKIE}={token}; Path={path}; HttpOnly; SameSite=Strict{secure}; Max-Age={max_age}"
+        )
     }
 }
 

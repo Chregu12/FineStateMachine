@@ -12,7 +12,7 @@ output of `cargo run -- guide` and served at `GET /api`. For a single machine us
 | Task | Place |
 |---|---|
 | new or changed workflow | `machines/*.yaml` with `tests:`; no Rust |
-| own condition, computation, call to another system | a project like `examples/shop`; not this crate |
+| own condition, computation, call to another system, login (LDAP, …) | a project like `examples/shop`; not this crate |
 | server settings | `fsm.yaml`, secrets from the environment |
 | new YAML key | `src/definition.rs` (type, validation), `src/engine.rs` (behaviour), `src/guide.md` |
 | new API route | `src/web/api.rs`, `src/guide.md` |
@@ -24,11 +24,13 @@ output of `cargo run -- guide` and served at `GET /api`. For a single machine us
 `definition` YAML types and validation → `engine` pure logic without I/O →
 `store` PostgreSQL or memory, one transaction per write → `web` API and UI.
 `worker` runs timers, `effects`, outbox (`dispatch`) and cleanup in the background.
+`service` starts all of it and can be embedded, `client` is the access from Rust.
 `extension` and `app` hold the registered functions, `cache` results in Redis,
 `scenario` the YAML tests, `guide` the generated instructions.
 
 ## Must stay true
 
+- The core knows no particular user directory; logins are registered from outside.
 - The engine does no I/O; everything it decides ends up in `Tree`.
 - Every write locks the root of its tree and stores state, history, outbox and
   effects in one transaction.
@@ -44,5 +46,18 @@ cargo run -- schema > schema/machine.schema.json    # after changes to definitio
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings           # also demands docs on public items
 cargo run -- validate
-cargo test        # needs initdb and redis-server, or TEST_DATABASE_URL and TEST_REDIS_URL
+cargo test        # needs initdb and redis-server, or TEST_DATABASE_URL
+                  # and TEST_REDIS_URL
 ```
+
+## Tests
+
+| Kind | File |
+|---|---|
+| behaviour of the engine | `tests/workflows.rs`, `tests/random.rs` (invariants with random events) |
+| functions, effects, Redis | `tests/extensions.rs` |
+| HTTP and UI | `tests/http_api.rs` |
+| PostgreSQL | `tests/postgres_persistence_e2e.rs` |
+| the real program as a process: crash, settings, commands | `tests/server_e2e.rs` |
+| use inside another application | `tests/embedding.rs` |
+| guide matches the program | `tests/guide.rs` |

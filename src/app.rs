@@ -2,23 +2,19 @@
 use std::future::Future;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use crate::cache::EffectCache;
+use crate::auth::{AuthenticatedUser, LoginRequest};
 use crate::config::{database_url, Config, FileConfig};
 use crate::console;
 use crate::definition::Registry;
-use crate::dispatch::Dispatcher;
 use crate::dispatch::OutboxMessage;
 use crate::effects::HttpEffect;
 use crate::extension::{Call, EffectCall, EffectResult, Extensions};
 use crate::guide;
+use crate::service::Service;
 use crate::store::Store;
-use crate::web::{router, AppState};
-use crate::worker::run_worker;
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
-use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 /// The server with the functions a project adds to it.
@@ -89,12 +85,43 @@ impl Fsm {
         self.add(|extensions| extensions.add_target(name, target))
     }
 
+    /// A way to log in for `auth.mode: name`, e.g. against a company directory.
+    /// Return `None` for a wrong name or password; errors are logged and refuse
+    /// the login. Clients with Basic auth cause a call per request. The limit
+    /// is 20 seconds.
+    pub fn login<F, Fut>(self, name: &str, login: F) -> Self
+    where
+        F: Fn(LoginRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<AuthenticatedUser>>> + Send + 'static,
+    {
+        self.add(|extensions| extensions.add_login(name, login))
+    }
+
     /// Loads and checks definitions with the registered functions, for tests.
     pub fn registry(self, dir: &Path) -> Result<Registry> {
         match self.problem {
             Some(problem) => Err(problem),
             None => Registry::load_dir_with(dir, self.extensions),
         }
+    }
+
+    fn configured_registry(self, file: &FileConfig, dir: &Path) -> Result<Registry> {
+        let configured = self.add(|extensions| add_http_effects(file, extensions));
+        let targets = file.target_names(&configured.extensions);
+        let registry = configured.registry(dir)?;
+        registry.check_targets(&targets)?;
+        Ok(registry)
+    }
+
+    /// Starts everything except the HTTP server, to embed the state machines in
+    /// another application. Reads `fsm.yaml` and the environment like the
+    /// server, but ignores the command line and leaves logging to the
+    /// application. See [`Service`] for what to do with the result.
+    pub async fn start(self) -> Result<Service> {
+        let file = FileConfig::load()?;
+        let registry = self.configured_registry(&file, &file.machines_dir())?;
+        let config = Config::from_file(file, registry.extensions())?;
+        Service::start(registry, config).await
     }
 
     /// Handles the command line; without arguments it starts the server.
@@ -133,10 +160,15 @@ impl Fsm {
             ["validate", dir] => PathBuf::from(dir),
             _ => file.machines_dir(),
         };
-        let configured = self.add(|extensions| add_http_effects(&file, extensions));
-        let targets = file.target_names(&configured.extensions);
-        let registry = configured.registry(&dir)?;
-        registry.check_targets(&targets)?;
+        // The first definition of a new project; there is nothing to load yet.
+        if let (["make:machine", name], true) = (&args[..], is_empty(&dir)) {
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("cannot create {}", dir.display()))?;
+            let created = console::make_machine(&Registry::new([])?, &dir, name)?;
+            println!("created {}", created.display());
+            return Ok(());
+        }
+        let registry = self.configured_registry(&file, &dir)?;
         let created = match args[..] {
             ["validate", ..] => return console::validate(&registry),
             ["guide", name] => {
@@ -156,6 +188,14 @@ impl Fsm {
         };
         println!("created {}", created.display());
         Ok(())
+    }
+}
+
+/// Whether the directory is missing or has no files.
+fn is_empty(dir: &Path) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
@@ -205,67 +245,30 @@ async fn serve(file: FileConfig, registry: Registry) -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let config = Config::from_file(file, registry.extensions())?;
-    let registry = Arc::new(registry);
-    let store = Arc::new(match &config.database_url {
-        Some(url) => {
-            let store = Store::connect(url).await?;
-            if config.auto_migrate {
-                store.migrate().await?;
-            } else if !console::pending(&store).await?.is_empty() {
-                bail!("the database needs the command `migrate` first");
-            }
-            store
-        }
-        None => Store::memory(),
-    });
-
-    store.reconcile(&registry).await?;
-
-    let cache = match &config.redis_url {
-        Some(url) => Some(EffectCache::connect(url, config.cache_ttl).await?),
-        None => None,
+    let addr = config.addr;
+    let mode = if config.database_url.is_some() {
+        "postgres"
+    } else {
+        "demo"
     };
-
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let dispatcher = config
-        .outbox
-        .as_ref()
-        .map(|targets| Dispatcher::new(targets, registry.extensions()))
-        .transpose()?;
-    let worker = tokio::spawn(run_worker(
-        Arc::clone(&store),
-        Arc::clone(&registry),
-        dispatcher,
-        cache.clone(),
-        config.retention,
-        shutdown_rx,
-    ));
-
+    let auth = config.auth.mode_name().to_string();
+    let effect_cache = config.redis_url.is_some();
+    let service = Service::start(registry, config).await?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("cannot listen on {addr}"))?;
     tracing::info!(
-        addr = %config.addr,
-        mode = if config.database_url.is_some() { "postgres" } else { "demo" },
-        auth = config.auth.mode_name(),
-        effect_cache = cache.is_some(),
-        machines = registry.iter().count(),
+        addr = %listener.local_addr()?,
+        mode,
+        auth,
+        effect_cache,
+        machines = service.registry().iter().count(),
         "FineStateMachine is ready"
     );
-    let listener = tokio::net::TcpListener::bind(config.addr)
-        .await
-        .with_context(|| format!("cannot listen on {}", config.addr))?;
-    let state = AppState::new(
-        store,
-        registry,
-        config.auth,
-        config.session_ttl_minutes,
-        config.secure_cookie,
-    );
-    axum::serve(listener, router(state))
+    axum::serve(listener, service.own_router())
         .with_graceful_shutdown(shutdown_signal())
         .await?;
-
-    let _ = shutdown_tx.send(true);
-    worker.await?;
-    Ok(())
+    service.shutdown().await
 }
 
 async fn shutdown_signal() {

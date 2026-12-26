@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::auth::{AuthenticatedUser, LoginRequest, BUILT_IN};
 use crate::definition::identifier;
 use crate::dispatch::OutboxMessage;
 
@@ -120,6 +121,8 @@ type Action = Arc<dyn Fn(&Call) -> Result<Map<String, Value>, String> + Send + S
 type FieldCheck = Arc<dyn Fn(&Value) -> Result<(), String> + Send + Sync>;
 type Effect = Arc<dyn Fn(EffectCall) -> Boxed<EffectResult> + Send + Sync>;
 pub(crate) type Target = Arc<dyn Fn(OutboxMessage) -> Boxed<Result<()>> + Send + Sync>;
+pub(crate) type Login =
+    Arc<dyn Fn(LoginRequest) -> Boxed<Result<Option<AuthenticatedUser>>> + Send + Sync>;
 
 /// All registered functions by name.
 #[derive(Clone, Default)]
@@ -129,6 +132,7 @@ pub struct Extensions {
     field_checks: BTreeMap<String, FieldCheck>,
     effects: BTreeMap<String, Effect>,
     targets: BTreeMap<String, Target>,
+    logins: BTreeMap<String, Login>,
 }
 
 impl fmt::Debug for Extensions {
@@ -139,6 +143,7 @@ impl fmt::Debug for Extensions {
             .field("field_checks", &self.field_checks.keys())
             .field("effects", &self.effects.keys())
             .field("targets", &self.targets.keys())
+            .field("logins", &self.logins.keys())
             .finish()
     }
 }
@@ -215,6 +220,23 @@ impl Extensions {
     {
         let target: Target = Arc::new(move |message| Box::pin(target(message)));
         insert(&mut self.targets, "target", name, target)
+    }
+
+    /// See `Fsm::login`.
+    pub fn add_login<F, Fut>(&mut self, name: &str, login: F) -> Result<()>
+    where
+        F: Fn(LoginRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<AuthenticatedUser>>> + Send + 'static,
+    {
+        if BUILT_IN.contains(&name.to_ascii_lowercase().as_str()) {
+            bail!("login `{name}` has the name of a built-in auth mode");
+        }
+        let login: Login = Arc::new(move |request| Box::pin(login(request)));
+        insert(&mut self.logins, "login", name, login)
+    }
+
+    pub(crate) fn login(&self, name: &str) -> Option<Login> {
+        self.logins.get(name).cloned()
     }
 
     pub(crate) fn targets(&self) -> &BTreeMap<String, Target> {

@@ -12,12 +12,3 @@ local_accounts:
   - username: southbound
     password_hash: REPLACE_WITH_HASH
     roles: [integrator]
-
-# For auth mode `ldap_bind`:
-# ldap_bind:
-#   url: ldaps://ldap.example.org:636
-#   bind_dn_template: uid={username},ou=people,dc=example,dc=org
-#   default_roles: [viewer]
-#   role_mappings:
-#     - group_dn: cn=fsm-operators,ou=groups,dc=example,dc=org
-#       roles: [operator]

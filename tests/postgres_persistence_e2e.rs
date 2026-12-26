@@ -1,9 +1,6 @@
 //! Persistence, concurrency and outbox delivery against a real PostgreSQL.
 use std::collections::BTreeMap;
-use std::fs;
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::process::Command as Process;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
@@ -17,74 +14,8 @@ use finestatemachine::{EffectCall, EffectError, Extensions};
 use serde_json::json;
 use uuid::Uuid;
 
-/// Uses `TEST_DATABASE_URL` (a fresh database per run) or a throwaway local
-/// cluster via `initdb`.
-enum TestPostgres {
-    External { url: String },
-    Local { base_dir: PathBuf, port: u16 },
-}
-
-impl TestPostgres {
-    async fn start() -> Result<Self> {
-        if let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") {
-            let name = format!("fsm_test_{}", Uuid::new_v4().simple());
-            let admin = sqlx::PgPool::connect(&admin_url).await?;
-            sqlx::query(&format!("CREATE DATABASE {name}"))
-                .execute(&admin)
-                .await?;
-            let base = admin_url
-                .rsplit_once('/')
-                .context("TEST_DATABASE_URL needs a database name")?
-                .0;
-            return Ok(Self::External {
-                url: format!("{base}/{name}"),
-            });
-        }
-
-        let base_dir = PathBuf::from("target/test-postgres").join(Uuid::new_v4().to_string());
-        fs::create_dir_all(&base_dir)?;
-        run_command(
-            Process::new("initdb")
-                .arg("-D")
-                .arg(base_dir.join("data"))
-                .args(["-U", "postgres", "-A", "trust", "--no-locale"]),
-            "initdb (set TEST_DATABASE_URL to use a running server instead)",
-        )?;
-        let port = free_port()?;
-        run_command(
-            Process::new("pg_ctl")
-                .arg("-D")
-                .arg(base_dir.join("data"))
-                .arg("-o")
-                .arg(format!("-F -p {port} -c listen_addresses=127.0.0.1"))
-                .args(["-w", "start"]),
-            "pg_ctl start",
-        )?;
-        Ok(Self::Local { base_dir, port })
-    }
-
-    fn database_url(&self) -> String {
-        match self {
-            Self::External { url } => url.clone(),
-            Self::Local { port, .. } => {
-                format!("postgres://postgres@127.0.0.1:{port}/postgres")
-            }
-        }
-    }
-}
-
-impl Drop for TestPostgres {
-    fn drop(&mut self) {
-        if let Self::Local { base_dir, .. } = self {
-            let _ = Process::new("pg_ctl")
-                .arg("-D")
-                .arg(base_dir.join("data"))
-                .args(["-m", "fast", "stop"])
-                .output();
-            let _ = fs::remove_dir_all(base_dir);
-        }
-    }
-}
+mod common;
+use common::TestPostgres;
 
 /// Webhook receiver that rejects the first delivery and accepts all others.
 async fn start_webhook_sink() -> Result<(String, Arc<Mutex<Vec<serde_json::Value>>>)> {
@@ -120,23 +51,6 @@ async fn start_webhook_sink() -> Result<(String, Arc<Mutex<Vec<serde_json::Value
     let url = format!("http://{}/events", listener.local_addr()?);
     tokio::spawn(async move { axum::serve(listener, app).await });
     Ok((url, received))
-}
-
-fn run_command(command: &mut Process, label: &str) -> Result<()> {
-    let status = command
-        .status()
-        .with_context(|| format!("failed to execute {label}"))?;
-    if !status.success() {
-        bail!("{label} failed with status {status}");
-    }
-    Ok(())
-}
-
-fn free_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
 }
 
 /// Effects run after the commit and report in one transaction with their row.
@@ -461,10 +375,21 @@ async fn postgres_store_persists_serializes_and_publishes() -> Result<()> {
     )?;
     let queued = store.outbox_summary().await?.context("outbox")?.pending;
     assert!(queued > 0);
+    // Counts deliveries, because on a slow machine the retries may be due
+    // before the loop has ended.
+    while store.process_outbox_once(&dispatcher).await? > 0 {}
+    let retried: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbox WHERE last_error IS NOT NULL AND last_error <> 'boom'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(retried, 2, "each first delivery failed");
+    sqlx::query("UPDATE outbox SET next_retry_at = NOW() WHERE published_at IS NULL")
+        .execute(&pool)
+        .await?;
     while store.process_outbox_once(&dispatcher).await? > 0 {}
     let summary = store.outbox_summary().await?.context("outbox")?;
-    assert_eq!(summary.published, queued - 2, "each first delivery failed");
-    assert_eq!(summary.pending, 2);
+    assert_eq!((summary.published, summary.pending), (queued, 0));
     assert_eq!(billing.lock().unwrap()[0]["event_type"], "routed.go");
     assert!(delivered
         .lock()
@@ -483,9 +408,19 @@ async fn postgres_store_persists_serializes_and_publishes() -> Result<()> {
     sqlx::query("UPDATE outbox SET published_at = published_at - INTERVAL '31 days'")
         .execute(&pool)
         .await?;
+    sqlx::query(
+        "UPDATE outbox SET published_at = NULL, created_at = NOW() - INTERVAL '31 days'
+         WHERE id = (SELECT id FROM outbox LIMIT 1)",
+    )
+    .execute(&pool)
+    .await?;
     store.cleanup_once(&retention).await?;
     let kept = store.outbox_summary().await?.context("outbox")?;
-    assert_eq!((kept.published, kept.pending), (0, 2));
+    assert_eq!(
+        (kept.published, kept.pending),
+        (0, 1),
+        "never sent, so kept"
+    );
     let requests = "SELECT COUNT(*) FROM requests";
     let before: i64 = sqlx::query_scalar(requests).fetch_one(&pool).await?;
     sqlx::query(

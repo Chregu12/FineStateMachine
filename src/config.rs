@@ -136,9 +136,9 @@ impl RetentionFile {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuthFile {
-    /// `open`, `local`, `ldap_bind` or `trusted_headers`.
+    /// `open`, `local`, `trusted_headers` or the name of a registered login.
     pub mode: Option<String>,
-    /// File with accounts or LDAP settings, see `auth.example.yaml`.
+    /// File with accounts, see `auth.example.yaml`.
     pub file: Option<PathBuf>,
 }
 
@@ -252,6 +252,8 @@ pub struct Config {
     pub retention: Retention,
     /// Who may log in.
     pub auth: DematoAuth,
+    /// Accept the auth mode `open` although others may reach the server.
+    pub allow_open: bool,
     /// Lifetime of browser sessions.
     pub session_ttl_minutes: i64,
     /// Send the session cookie over HTTPS only.
@@ -318,11 +320,9 @@ impl Config {
         let auth_file = non_empty("DEMATO_AUTH_FILE")
             .map(PathBuf::from)
             .or_else(|| file.auth.file.clone());
-        let auth = DematoAuth::from_settings(&auth_mode, auth_file.as_deref())?;
-        if matches!(auth, DematoAuth::Open)
-            && !addr.ip().is_loopback()
-            && !flag("DEMATO_ALLOW_INSECURE_OPEN").unwrap_or(false)
-        {
+        let allow_open = flag("DEMATO_ALLOW_INSECURE_OPEN").unwrap_or(false);
+        let auth = DematoAuth::from_settings(&auth_mode, auth_file.as_deref(), extensions)?;
+        if matches!(auth, DematoAuth::Open) && !addr.ip().is_loopback() && !allow_open {
             bail!(
                 "auth mode `open` grants admin to everyone and is only allowed on loopback; \
                  configure auth.mode"
@@ -352,6 +352,7 @@ impl Config {
             outbox,
             retention: file.retention.parse()?,
             auth,
+            allow_open,
             session_ttl_minutes,
             secure_cookie: flag("DEMATO_SESSION_SECURE")
                 .or(file.session.secure_cookie)

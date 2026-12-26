@@ -2,26 +2,35 @@
 //!
 //! Supported modes:
 //! - open access
-//! - local accounts from JSON configuration
-//! - direct LDAP bind
+//! - local accounts from the auth file
 //! - trusted headers from an upstream reverse proxy or SSO layer
+//! - a login registered with [`Fsm::login`](crate::Fsm::login), for any other
+//!   user directory
 //!
 //! Roles are free-form names referenced by the machine definitions. `admin` may
 //! do everything; every authenticated user may read.
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use argon2::password_hash::phc::PasswordHash;
 use argon2::{Argon2, PasswordHasher, PasswordVerifier};
-use ldap3::{LdapConn, LdapConnSettings, Scope, SearchEntry};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use crate::engine::ADMIN;
+use crate::extension::{Extensions, Login};
+
+/// Modes that are not registered logins.
+pub(crate) const BUILT_IN: [&str; 3] = ["open", "local", "trusted_headers"];
+
+/// Limit for one call of a registered login.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Authenticated identity returned by DEMATO auth providers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,8 +45,23 @@ pub struct AuthenticatedUser {
     pub provider: String,
 }
 
-/// Login payload accepted by the DEMATO session login endpoint.
-#[derive(Debug, Clone, Deserialize)]
+impl AuthenticatedUser {
+    /// For a registered login; the server fills in the provider.
+    pub fn new<R: Into<String>>(
+        username: impl Into<String>,
+        roles: impl IntoIterator<Item = R>,
+    ) -> Self {
+        Self {
+            username: username.into(),
+            display_name: None,
+            roles: roles.into_iter().map(Into::into).collect(),
+            provider: String::new(),
+        }
+    }
+}
+
+/// Username and password from the login form, `POST /api/login` or Basic auth.
+#[derive(Clone, Deserialize)]
 pub struct LoginRequest {
     /// Login name.
     pub username: String,
@@ -51,9 +75,6 @@ pub struct DematoAuthConfig {
     /// For mode `local`.
     #[serde(default)]
     pub local_accounts: Vec<LocalAccount>,
-    /// For mode `ldap_bind`.
-    #[serde(default)]
-    pub ldap_bind: Option<LdapBindAuthConfig>,
     /// For mode `trusted_headers`.
     #[serde(default)]
     pub trusted_headers: TrustedHeaderAuthConfig,
@@ -73,70 +94,7 @@ pub struct LocalAccount {
     pub roles: Vec<String>,
 }
 
-/// Direct LDAP bind configuration. Users are resolved first and then bound with
-/// their own credentials. Groups can optionally be mapped to DEMATO roles.
-#[derive(Debug, Clone, Deserialize)]
-pub struct LdapBindAuthConfig {
-    /// `ldaps://host:636`.
-    pub url: String,
-    /// DN of a user with `{username}` as placeholder; saves the search.
-    #[serde(default)]
-    pub bind_dn_template: Option<String>,
-    /// Account that searches for users and groups.
-    #[serde(default)]
-    pub service_bind_dn: Option<String>,
-    /// Its password.
-    #[serde(default)]
-    pub service_bind_password: Option<String>,
-    /// Where to search for users.
-    #[serde(default)]
-    pub user_search_base: Option<String>,
-    /// Filter that finds the user.
-    #[serde(default = "default_user_filter")]
-    pub user_filter: String,
-    /// Attribute with the name to show.
-    #[serde(default = "default_display_name_attribute")]
-    pub display_name_attribute: String,
-    /// Attribute of the user that lists groups.
-    #[serde(default = "default_group_attribute")]
-    pub group_attribute: String,
-    /// Where to search for groups, if they are not listed at the user.
-    #[serde(default)]
-    pub group_search_base: Option<String>,
-    /// Filter that finds the groups of the user.
-    #[serde(default = "default_group_filter")]
-    pub group_filter: String,
-    /// Attribute with the name of a group.
-    #[serde(default = "default_group_name_attribute")]
-    pub group_name_attribute: String,
-    /// Limit for connecting.
-    #[serde(default = "default_ldap_timeout_seconds")]
-    pub timeout_seconds: u64,
-    /// Name reported by `whoami`.
-    #[serde(default = "default_ldap_provider")]
-    pub provider: String,
-    /// Roles of every user.
-    #[serde(default = "default_ldap_roles")]
-    pub default_roles: Vec<String>,
-    /// Additional roles by group.
-    #[serde(default)]
-    pub role_mappings: Vec<LdapRoleMapping>,
-}
-
-/// Maps LDAP groups to DEMATO roles.
-#[derive(Debug, Clone, Deserialize)]
-pub struct LdapRoleMapping {
-    /// Full DN of the group.
-    #[serde(default)]
-    pub group_dn: Option<String>,
-    /// Or its name.
-    #[serde(default)]
-    pub group_name: Option<String>,
-    /// Roles for its members.
-    pub roles: Vec<String>,
-}
-
-/// Trusted-header mode for deployments where LDAP/SSO happens upstream.
+/// Trusted-header mode for deployments where the login happens upstream.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TrustedHeaderAuthConfig {
     /// Header with the login name.
@@ -183,16 +141,29 @@ pub enum DematoAuth {
         /// All accounts.
         accounts: Vec<LocalAccount>,
     },
-    /// Users log in with their LDAP password.
-    LdapBind(LdapBindAuthConfig),
     /// A reverse proxy has authenticated the user.
     TrustedHeaders(TrustedHeaderAuthConfig),
+    /// A login the project registered.
+    Registered(RegisteredLogin),
+}
+
+/// See [`Fsm::login`](crate::Fsm::login).
+#[derive(Clone)]
+pub struct RegisteredLogin {
+    name: String,
+    login: Login,
+}
+
+impl fmt::Debug for RegisteredLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("RegisteredLogin").field(&self.name).finish()
+    }
 }
 
 impl DematoAuth {
-    /// `file` holds accounts or LDAP settings; secrets for trusted headers
-    /// come from the environment.
-    pub fn from_settings(mode: &str, file: Option<&Path>) -> Result<Self> {
+    /// `mode` is built in or the name of a registered login. `file` holds the
+    /// accounts; the secret for trusted headers comes from the environment.
+    pub fn from_settings(mode: &str, file: Option<&Path>, extensions: &Extensions) -> Result<Self> {
         match mode.to_ascii_lowercase().as_str() {
             "open" => Ok(Self::Open),
             "local" => {
@@ -212,13 +183,6 @@ impl DematoAuth {
                     accounts: config.local_accounts,
                 })
             }
-            "ldap_bind" => {
-                let config = load_auth_config(file)?;
-                let ldap_bind = config.ldap_bind.ok_or_else(|| {
-                    anyhow!("DEMATO auth mode `ldap_bind` requires `ldap_bind` config")
-                })?;
-                Ok(Self::LdapBind(ldap_bind))
-            }
             "trusted_headers" => {
                 let config = load_auth_config(file)?;
                 let mut trusted = config.trusted_headers;
@@ -230,21 +194,31 @@ impl DematoAuth {
                     )?;
                 Ok(Self::TrustedHeaders(trusted))
             }
-            other => bail!("unsupported DEMATO_AUTH_MODE `{other}`"),
+            _ => match extensions.login(mode) {
+                Some(login) => Ok(Self::Registered(RegisteredLogin {
+                    name: mode.to_string(),
+                    login,
+                })),
+                None => bail!(
+                    "unsupported auth mode `{mode}`: use {} or a name registered with `Fsm::login`",
+                    BUILT_IN.map(|name| format!("`{name}`")).join(", ")
+                ),
+            },
         }
     }
 
     /// Name as in `auth.mode`.
-    pub fn mode_name(&self) -> &'static str {
+    pub fn mode_name(&self) -> &str {
         match self {
             Self::Open => "open",
             Self::Local { .. } => "local",
-            Self::LdapBind(_) => "ldap_bind",
             Self::TrustedHeaders(_) => "trusted_headers",
+            Self::Registered(registered) => &registered.name,
         }
     }
 
-    /// Identifies the sender of a request without a session.
+    /// Identifies the sender of a request without a session. Blocks: call it on
+    /// a blocking thread of the Tokio runtime.
     pub fn authenticate_headers(
         &self,
         headers: &BTreeMap<String, String>,
@@ -257,17 +231,18 @@ impl DematoAuth {
                 };
                 authenticate_local_credentials(&username, &password, accounts).map(Some)
             }
-            Self::LdapBind(config) => {
+            Self::Registered(registered) => {
                 let Some((username, password)) = parse_basic_credentials(headers)? else {
                     return Err(AuthError::basic());
                 };
-                authenticate_ldap_login(config, &username, &password).map(Some)
+                registered.check(&username, &password).map(Some)
             }
             Self::TrustedHeaders(config) => authenticate_trusted_headers(headers, config),
         }
     }
 
-    /// Checks a login form or `POST /api/login`.
+    /// Checks a login form or `POST /api/login`. Blocks like
+    /// [`authenticate_headers`](Self::authenticate_headers).
     pub fn authenticate_login(
         &self,
         username: &str,
@@ -278,9 +253,9 @@ impl DematoAuth {
             Self::Local { accounts } => {
                 authenticate_local_credentials(username, password, accounts)
             }
-            Self::LdapBind(config) => authenticate_ldap_login(config, username, password),
+            Self::Registered(registered) => registered.check(username, password),
             Self::TrustedHeaders(_) => Err(AuthError::login_unavailable(
-                "trusted header mode expects upstream LDAP/SSO authentication",
+                "trusted header mode expects a reverse proxy to authenticate the user",
             )),
         }
     }
@@ -434,198 +409,42 @@ fn authenticate_trusted_headers(
     }))
 }
 
-fn authenticate_ldap_login(
-    config: &LdapBindAuthConfig,
-    username: &str,
-    password: &str,
-) -> Result<AuthenticatedUser, AuthError> {
-    if username.trim().is_empty() || password.is_empty() {
-        return Err(AuthError::unauthorized(
-            "username and password are required",
-        ));
-    }
-
-    let resolved =
-        resolve_ldap_user(config, username).map_err(|error| ldap_failure("lookup", &error))?;
-    let mut bind_conn = ldap_connect(config).map_err(|error| ldap_failure("connection", &error))?;
-
-    bind_conn
-        .simple_bind(&resolved.dn, password)
-        .map_err(|_| AuthError::unauthorized("invalid username or password"))?
-        .success()
-        .map_err(|_| AuthError::unauthorized("invalid username or password"))?;
-
-    let user_entry = if resolved.has_details() {
-        resolved
-    } else {
-        fetch_user_details_from_dn(&mut bind_conn, config, &resolved.dn)
-            .map_err(|error| ldap_failure("profile lookup", &error))?
-    };
-
-    let roles = map_ldap_roles(config, &user_entry.group_dns, &user_entry.group_names);
-    Ok(AuthenticatedUser {
-        username: username.to_string(),
-        display_name: user_entry.display_name,
-        roles,
-        provider: config.provider.clone(),
-    })
-}
-
-/// Directory details go to the log, not to the unauthenticated client.
-fn ldap_failure(step: &str, error: &anyhow::Error) -> AuthError {
-    tracing::warn!(step, error = %format!("{error:#}"), "ldap authentication failed");
-    AuthError::unauthorized("authentication failed")
-}
-
-fn resolve_ldap_user(config: &LdapBindAuthConfig, username: &str) -> Result<ResolvedLdapUser> {
-    if let Some(template) = &config.bind_dn_template {
-        return Ok(ResolvedLdapUser {
-            dn: template.replace("{username}", &escape_dn_value(username)),
-            display_name: None,
-            group_dns: Vec::new(),
-            group_names: Vec::new(),
-        });
-    }
-
-    let base = config
-        .user_search_base
-        .as_deref()
-        .ok_or_else(|| anyhow!("ldap_bind requires either bind_dn_template or user_search_base"))?;
-    let mut ldap = ldap_connect(config)?;
-
-    if let Some(service_bind_dn) = &config.service_bind_dn {
-        ldap.simple_bind(
-            service_bind_dn,
-            config.service_bind_password.as_deref().unwrap_or(""),
-        )?
-        .success()?;
-    }
-
-    let filter = config
-        .user_filter
-        .replace("{username}", &escape_filter_value(username));
-    let attrs = vec![
-        config.display_name_attribute.as_str(),
-        config.group_attribute.as_str(),
-    ];
-    let (entries, _) = ldap
-        .search(base, Scope::Subtree, &filter, attrs)?
-        .success()?;
-    let entry = entries
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("ldap user `{username}` not found"))?;
-    let entry = SearchEntry::construct(entry);
-    let dn = entry.dn.clone();
-    let display_name = first_attribute(&entry, &config.display_name_attribute);
-    let mut group_dns = attribute_values(&entry, &config.group_attribute);
-    let mut group_names = group_dns
-        .iter()
-        .filter_map(|dn| cn_from_dn(dn))
-        .collect::<Vec<_>>();
-
-    if group_dns.is_empty() {
-        if let Some(group_base) = &config.group_search_base {
-            let filter = config
-                .group_filter
-                .replace("{user_dn}", &escape_filter_value(&dn))
-                .replace("{username}", &escape_filter_value(username));
-            let attrs = vec![config.group_name_attribute.as_str()];
-            let (groups, _) = ldap
-                .search(group_base, Scope::Subtree, &filter, attrs)?
-                .success()?;
-            for group in groups {
-                let group = SearchEntry::construct(group);
-                group_dns.push(group.dn.clone());
-                if let Some(group_name) = first_attribute(&group, &config.group_name_attribute) {
-                    group_names.push(group_name);
-                }
+impl RegisteredLogin {
+    fn check(&self, username: &str, password: &str) -> Result<AuthenticatedUser, AuthError> {
+        // Many directories accept an empty password as an anonymous login.
+        if username.trim().is_empty() || password.is_empty() {
+            return Err(AuthError::unauthorized(
+                "username and password are required",
+            ));
+        }
+        let request = LoginRequest {
+            username: username.to_string(),
+            password: password.to_string(),
+        };
+        let login = Arc::clone(&self.login);
+        // A task of its own, so that a panic in the login ends only the task.
+        let runtime = tokio::runtime::Handle::current();
+        let answer = runtime.block_on(runtime.spawn(async move {
+            tokio::time::timeout(LOGIN_TIMEOUT, async move { login(request).await }).await
+        }));
+        let result = match answer {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(anyhow!("no answer within {LOGIN_TIMEOUT:?}")),
+            Err(error) => Err(anyhow!("the login function failed: {error}")),
+        };
+        match result {
+            Ok(Some(user)) => Ok(AuthenticatedUser {
+                provider: self.name.clone(),
+                ..user
+            }),
+            Ok(None) => Err(AuthError::unauthorized("invalid username or password")),
+            Err(error) => {
+                // Details go to the log, not to the unauthenticated client.
+                tracing::warn!(login = self.name, error = %format!("{error:#}"), "login failed");
+                Err(AuthError::unauthorized("authentication failed"))
             }
         }
     }
-
-    Ok(ResolvedLdapUser {
-        dn,
-        display_name,
-        group_dns,
-        group_names,
-    })
-}
-
-fn fetch_user_details_from_dn(
-    ldap: &mut LdapConn,
-    config: &LdapBindAuthConfig,
-    user_dn: &str,
-) -> Result<ResolvedLdapUser> {
-    let attrs = vec![
-        config.display_name_attribute.as_str(),
-        config.group_attribute.as_str(),
-    ];
-    let (entries, _) = ldap
-        .search(user_dn, Scope::Base, "(objectClass=*)", attrs)?
-        .success()?;
-    let entry = entries
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("ldap user entry `{user_dn}` not readable after bind"))?;
-    let entry = SearchEntry::construct(entry);
-    Ok(ResolvedLdapUser {
-        dn: user_dn.to_string(),
-        display_name: first_attribute(&entry, &config.display_name_attribute),
-        group_dns: attribute_values(&entry, &config.group_attribute),
-        group_names: attribute_values(&entry, &config.group_attribute)
-            .into_iter()
-            .filter_map(|dn| cn_from_dn(&dn))
-            .collect(),
-    })
-}
-
-fn map_ldap_roles(
-    config: &LdapBindAuthConfig,
-    group_dns: &[String],
-    group_names: &[String],
-) -> Vec<String> {
-    let mut roles = Vec::new();
-
-    for mapping in &config.role_mappings {
-        let dn_match = mapping.group_dn.as_ref().is_some_and(|group_dn| {
-            group_dns
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(group_dn))
-        });
-        let name_match = mapping.group_name.as_ref().is_some_and(|group_name| {
-            group_names
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(group_name))
-        });
-        if dn_match || name_match {
-            for role in &mapping.roles {
-                if !roles.contains(role) {
-                    roles.push(role.clone());
-                }
-            }
-        }
-    }
-
-    if roles.is_empty() {
-        for role in &config.default_roles {
-            if !roles.contains(role) {
-                roles.push(role.clone());
-            }
-        }
-    }
-
-    roles
-}
-
-fn ldap_connect(config: &LdapBindAuthConfig) -> Result<LdapConn> {
-    // More than one rustls backend is linked, so ldaps needs an explicit
-    // process default. An error only means one is already installed.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let settings =
-        LdapConnSettings::new().set_conn_timeout(Duration::from_secs(config.timeout_seconds));
-    LdapConn::with_settings(settings, &config.url)
-        .with_context(|| format!("failed to connect to LDAP at {}", config.url))
 }
 
 fn load_auth_config(path: Option<&Path>) -> Result<DematoAuthConfig> {
@@ -681,57 +500,6 @@ fn parse_roles(value: &str) -> Result<Vec<String>> {
     Ok(roles)
 }
 
-fn first_attribute(entry: &SearchEntry, key: &str) -> Option<String> {
-    entry
-        .attrs
-        .get(key)
-        .and_then(|values| values.first())
-        .cloned()
-}
-
-fn attribute_values(entry: &SearchEntry, key: &str) -> Vec<String> {
-    entry.attrs.get(key).cloned().unwrap_or_default()
-}
-
-fn cn_from_dn(dn: &str) -> Option<String> {
-    dn.split(',')
-        .find_map(|part| {
-            part.trim()
-                .strip_prefix("CN=")
-                .or_else(|| part.trim().strip_prefix("cn="))
-        })
-        .map(ToOwned::to_owned)
-}
-
-fn escape_filter_value(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '*' => escaped.push_str("\\2a"),
-            '(' => escaped.push_str("\\28"),
-            ')' => escaped.push_str("\\29"),
-            '\\' => escaped.push_str("\\5c"),
-            '\0' => escaped.push_str("\\00"),
-            _ => escaped.push(ch),
-        }
-    }
-    escaped
-}
-
-fn escape_dn_value(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            ',' | '+' | '"' | '\\' | '<' | '>' | ';' | '=' | '#' => {
-                escaped.push('\\');
-                escaped.push(ch);
-            }
-            _ => escaped.push(ch),
-        }
-    }
-    escaped
-}
-
 fn decode_basic(encoded: &str) -> Result<String> {
     let bytes = decode_base64(encoded)?;
     String::from_utf8(bytes).context("basic auth payload was not valid UTF-8")
@@ -782,57 +550,11 @@ fn default_display_name_header() -> String {
 }
 
 fn default_trusted_provider() -> String {
-    "ldap-proxy".to_string()
+    "proxy".to_string()
 }
 
 fn default_secret_header() -> String {
     "x-demato-proxy-secret".to_string()
-}
-
-fn default_ldap_provider() -> String {
-    "ldap-bind".to_string()
-}
-
-fn default_user_filter() -> String {
-    "(uid={username})".to_string()
-}
-
-fn default_group_filter() -> String {
-    "(member={user_dn})".to_string()
-}
-
-fn default_display_name_attribute() -> String {
-    "displayName".to_string()
-}
-
-fn default_group_attribute() -> String {
-    "memberOf".to_string()
-}
-
-fn default_group_name_attribute() -> String {
-    "cn".to_string()
-}
-
-fn default_ldap_timeout_seconds() -> u64 {
-    5
-}
-
-fn default_ldap_roles() -> Vec<String> {
-    vec!["viewer".to_string()]
-}
-
-#[derive(Debug, Clone)]
-struct ResolvedLdapUser {
-    dn: String,
-    display_name: Option<String>,
-    group_dns: Vec<String>,
-    group_names: Vec<String>,
-}
-
-impl ResolvedLdapUser {
-    fn has_details(&self) -> bool {
-        self.display_name.is_some() || !self.group_dns.is_empty() || !self.group_names.is_empty()
-    }
 }
 
 #[cfg(test)]
@@ -920,37 +642,5 @@ mod tests {
         };
         assert!(auth.authenticate_login("support", "wrong").is_err());
         assert!(auth.authenticate_login("nobody", "secret").is_err());
-    }
-
-    #[test]
-    fn group_mapping_upgrades_roles() {
-        let config = LdapBindAuthConfig {
-            url: "ldap://directory.example.org".to_string(),
-            bind_dn_template: Some("uid={username},ou=people,dc=example,dc=org".to_string()),
-            service_bind_dn: None,
-            service_bind_password: None,
-            user_search_base: None,
-            user_filter: default_user_filter(),
-            display_name_attribute: default_display_name_attribute(),
-            group_attribute: default_group_attribute(),
-            group_search_base: None,
-            group_filter: default_group_filter(),
-            group_name_attribute: default_group_name_attribute(),
-            timeout_seconds: default_ldap_timeout_seconds(),
-            provider: default_ldap_provider(),
-            default_roles: default_ldap_roles(),
-            role_mappings: vec![LdapRoleMapping {
-                group_dn: Some("cn=demato-admins,ou=groups,dc=example,dc=org".to_string()),
-                group_name: None,
-                roles: vec!["admin".to_string()],
-            }],
-        };
-
-        let roles = map_ldap_roles(
-            &config,
-            &["cn=demato-admins,ou=groups,dc=example,dc=org".to_string()],
-            &[],
-        );
-        assert_eq!(roles, vec!["admin".to_string()]);
     }
 }

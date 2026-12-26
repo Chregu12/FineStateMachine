@@ -19,6 +19,7 @@ use tower_http::trace::TraceLayer;
 use crate::auth::{AuthError, AuthenticatedUser, DematoAuth};
 use crate::definition::Registry;
 use crate::engine::Actor;
+use crate::service::Running;
 use crate::store::Store;
 use session::{LoginThrottle, SessionStore};
 
@@ -30,6 +31,9 @@ pub struct AppState {
     auth: Arc<DematoAuth>,
     sessions: Arc<SessionStore>,
     throttle: Arc<LoginThrottle>,
+    /// Path below which the routes are mounted; empty for the root.
+    base: Arc<str>,
+    _running: Option<Arc<Running>>,
 }
 
 impl AppState {
@@ -47,6 +51,33 @@ impl AppState {
             auth: Arc::new(auth),
             sessions: Arc::new(SessionStore::new(session_ttl_minutes, secure_cookie)),
             throttle: Arc::new(LoginThrottle::default()),
+            base: "".into(),
+            _running: None,
+        }
+    }
+
+    /// Keeps the background work running as long as there is a router.
+    pub(crate) fn keep(mut self, running: Arc<Running>) -> Self {
+        self._running = Some(running);
+        self
+    }
+
+    /// For routes that are mounted below a path.
+    pub(crate) fn below(mut self, prefix: &str) -> Self {
+        self.base = prefix.into();
+        self
+    }
+
+    pub(crate) fn auth_mode(&self) -> &DematoAuth {
+        &self.auth
+    }
+
+    /// Address of the overview.
+    fn home(&self) -> &str {
+        if self.base.is_empty() {
+            "/"
+        } else {
+            &self.base
         }
     }
 
@@ -64,7 +95,7 @@ impl AppState {
                 return Err(AuthError::throttled());
             }
         }
-        // Password hashing and LDAP block, so keep them off the async threads.
+        // Password hashing and registered logins block, so keep them off the async threads.
         let result = tokio::task::spawn_blocking(move || auth.authenticate_headers(&headers))
             .await
             .unwrap_or_else(|_| Err(AuthError::throttled()));
@@ -89,7 +120,7 @@ impl AppState {
             .unwrap_or_else(|_| Err(AuthError::throttled()));
         self.throttle.record(&username, result.is_ok());
         let user = result?;
-        let cookie = self.sessions.create(user.clone());
+        let cookie = self.sessions.create(user.clone(), self.home());
         Ok((user, cookie))
     }
 }
