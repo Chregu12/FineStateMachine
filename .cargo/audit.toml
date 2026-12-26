@@ -1,0 +1,5 @@
+# Both crates are only in Cargo.lock because of sqlx's optional MySQL and SQLite
+# drivers, which are not enabled. Verify with `cargo tree -i <crate>` (empty).
+# Remove these entries if one of those drivers is ever enabled.
+[advisories]
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0459"]

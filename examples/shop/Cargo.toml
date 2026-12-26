@@ -1,0 +1,14 @@
+# A project of its own that uses the state machine as a component.
+[package]
+name = "shop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+finestatemachine = { path = "../.." }   # or a git / registry dependency
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+serde_json = "1"
+anyhow = "1"
+
+[workspace]

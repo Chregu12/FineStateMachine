@@ -1,0 +1,6 @@
+target
+.git
+.env
+auth.yaml
+backup
+*.tar.gz

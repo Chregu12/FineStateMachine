@@ -1,0 +1,65 @@
+# yaml-language-server: $schema=../schema/machine.schema.json
+# A domain order. Its tasks are passed as children when it is created.
+machine: order
+title: Order
+initial: entered
+
+fields:
+  name: { type: string, required: true, min: 1, max: 200 }
+  quantity: { type: integer, min: 1 }
+  hold_reason: { type: string, max: 500 }
+
+states:
+  entered: {}
+  submitted: {}
+  in_progress: {}
+  held: { tone: warn }
+  cancel_requested: { tone: warn }
+  failed: { tone: bad }
+  completed: { terminal: true, tone: good }
+  cancelled: { terminal: true }
+
+transitions:
+  - { event: submit, from: entered, to: submitted, roles: [integrator, operator] }
+  - { event: start, from: submitted, to: in_progress, roles: [integrator, operator] }
+  - { event: hold, from: in_progress, to: held, require: [hold_reason], inputs: [hold_reason] }
+  - { event: resume, from: held, to: in_progress }
+
+  # Cancelling a running order needs the confirmation of the southbound system.
+  - { event: cancel, from: [entered, submitted], to: cancelled, children_event: cancel }
+  - event: request_cancel
+    from: [in_progress, held]
+    to: cancel_requested
+    roles: [integrator, operator]
+    require: [reason]
+  - { event: cancel_accepted, from: cancel_requested, to: cancelled, roles: [integrator], children_event: cancel }
+  - { event: cancel_rejected, from: cancel_requested, to: in_progress, roles: [integrator] }
+
+  - { event: fail, from: [in_progress], to: failed, roles: [integrator], require: [reason] }
+  # `retry` repeats the failed tasks, `restart` all of them.
+  - { event: retry, from: failed, to: in_progress, children_event: retry }
+  - { event: restart, from: failed, to: in_progress, children_event: restart }
+
+rollup:
+  - { to: failed, from: [in_progress], children: task, any: [failed] }
+  - { to: completed, from: [in_progress], children: task, all: [done] }
+
+tests:
+  - name: a failed task is repeated
+    context: { name: Fibre }
+    children:
+      - { machine: task, context: { domain: network } }
+      - { machine: task, context: { domain: billing } }
+    steps:
+      - { event: submit }
+      - { event: start, expect: in_progress }
+      - { at: task#2, event: fail, data: { reason: no port }, expect: failed }
+      - { expect: failed }
+      - { event: retry, as: operator, expect: in_progress }
+      - { at: task#2, expect: planned }
+      - { at: task#1, event: start }
+      - { at: task#1, event: complete }
+      - { expect: in_progress }
+      - { at: task#2, event: start }
+      - { at: task#2, event: complete }
+      - { expect: completed }

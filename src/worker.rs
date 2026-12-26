@@ -1,114 +1,88 @@
-use sqlx::PgPool;
-use uuid::Uuid;
-use rand::Rng;
-use anyhow::Result;
+//! Background work: state timeouts, effects, outbox delivery and cleanup.
+//! Each runs in its own loop, so a slow one does not hold up the others.
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
 
-pub async fn run_worker(pool: PgPool) {
-    loop {
-        // A unique token per run for leasing
-        let worker_lease_token = Uuid::new_v4();
+use tokio::sync::watch;
 
-        match claim_and_process_tasks(&pool, worker_lease_token).await {
-            Ok(count) => {
-                if count == 0 {
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+use crate::cache::EffectCache;
+use crate::config::Retention;
+use crate::definition::Registry;
+use crate::dispatch::Dispatcher;
+use crate::effects;
+use crate::engine::Error;
+use crate::store::Store;
+
+const POLL: Duration = Duration::from_secs(1);
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(3_600);
+
+/// Runs until `shutdown` changes. Without a dispatcher no outbox events are
+/// delivered; everything else still happens.
+pub async fn run_worker(
+    store: Arc<Store>,
+    registry: Arc<Registry>,
+    dispatcher: Option<Dispatcher>,
+    cache: Option<EffectCache>,
+    retention: Retention,
+    shutdown: watch::Receiver<bool>,
+) {
+    tokio::join!(
+        repeat("timers", POLL, shutdown.clone(), || async {
+            Ok(store.process_timers_once(&registry).await? > 0)
+        }),
+        repeat("effects", POLL, shutdown.clone(), || async {
+            Ok(effects::process_once(&store, &registry, cache.as_ref()).await? > 0)
+        }),
+        async {
+            if let Some(dispatcher) = &dispatcher {
+                repeat("outbox", POLL, shutdown.clone(), || async {
+                    Ok(store.process_outbox_once(dispatcher).await? > 0)
+                })
+                .await;
+            }
+        },
+        repeat("cleanup", CLEANUP_INTERVAL, shutdown.clone(), || {
+            store.cleanup_once(&retention)
+        }),
+    );
+}
+
+/// Calls `step` until shutdown and pauses for `idle` when it reports no more
+/// work. Errors, for example a database restart, are logged and retried.
+async fn repeat<F, Fut>(
+    name: &str,
+    idle: Duration,
+    mut shutdown: watch::Receiver<bool>,
+    mut step: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<bool, Error>>,
+{
+    let mut failures = 0u32;
+    while !*shutdown.borrow() {
+        let pause = match step().await {
+            Ok(more) => {
+                failures = 0;
+                if more {
+                    Duration::from_millis(100)
+                } else {
+                    idle
                 }
             }
-            Err(e) => {
-                eprintln!("Worker error: {}", e);
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            Err(error) => {
+                failures = failures.saturating_add(1);
+                tracing::error!(name, %error, failures, "background work failed");
+                Duration::from_secs(2u64.saturating_pow(failures.min(6)))
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(pause) => {}
+            changed = shutdown.changed() => {
+                if changed.is_err() {
+                    break;
+                }
             }
         }
     }
-}
-
-async fn claim_and_process_tasks(pool: &PgPool, token: Uuid) -> Result<usize> {
-    // 1. Claim Query with SKIP LOCKED
-    let tasks = sqlx::query!(
-        r#"
-        UPDATE outbox 
-        SET locked_at = NOW(), 
-            locked_by = $1, 
-            attempts = attempts + 1
-        WHERE id IN (
-            SELECT id FROM outbox
-            WHERE published_at IS NULL 
-              AND failed_at IS NULL
-              AND (locked_at IS NULL OR locked_at < NOW() - INTERVAL '5 minutes')
-              AND next_retry_at <= NOW()
-            ORDER BY next_retry_at ASC
-            FOR UPDATE SKIP LOCKED 
-            LIMIT 5
-        ) 
-        RETURNING id, event_type, payload, attempts
-        "#,
-        token
-    )
-    .fetch_all(pool)
-    .await?;
-
-    let count = tasks.len();
-
-    for task in tasks {
-        let attempts = task.attempts.unwrap_or(0);
-
-        // 2. Dead-Letter Guard
-        if attempts >= 20 {
-            sqlx::query!(
-                "UPDATE outbox SET failed_at = NOW(), locked_at = NULL, locked_by = NULL WHERE id = $1",
-                task.id
-            )
-            .execute(pool)
-            .await?;
-            continue;
-        }
-
-        // 3. Dispatching
-        match perform_dispatch(&task.event_type, &task.payload).await {
-            Ok(_) => {
-                sqlx::query!(
-                    r#"
-                    UPDATE outbox 
-                    SET published_at = NOW(), 
-                        locked_at = NULL, 
-                        locked_by = NULL 
-                    WHERE id = $1 AND locked_by = $2
-                    "#,
-                    task.id,
-                    token
-                )
-                .execute(pool)
-                .await?;
-            }
-            Err(e) => {
-                let jitter = rand::thread_rng().gen_range(0..10);
-                let backoff_secs = (2u64.pow(attempts as u32) + jitter).min(3600) as f64;
-
-                sqlx::query!(
-                    r#"
-                    UPDATE outbox 
-                    SET next_retry_at = NOW() + make_interval(secs => $1), 
-                        locked_at = NULL, 
-                        locked_by = NULL, 
-                        last_error = $2
-                    WHERE id = $3 AND locked_by = $4
-                    "#,
-                    backoff_secs,
-                    e.to_string(),
-                    task.id,
-                    token
-                )
-                .execute(pool)
-                .await?;
-            }
-        }
-    }
-
-    Ok(count)
-}
-
-async fn perform_dispatch(event_type: &str, payload: &serde_json::Value) -> Result<()> {
-    println!("Worker: Dispatching event {} with payload {:?}", event_type, payload);
-    // Real integration logic would go here
-    Ok(())
 }

@@ -1,0 +1,59 @@
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: fsm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+      POSTGRES_DB: finestatemachine
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fsm -d finestatemachine"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  # Remembers results of effects, so they are not repeated after a crash.
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - redisdata:/data
+
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://fsm:${POSTGRES_PASSWORD:?set it in .env}@db:5432/finestatemachine
+      REDIS_URL: redis://redis:6379
+      DEMATO_AUTH_MODE: local
+      DEMATO_AUTH_FILE: /etc/fsm/auth.yaml
+      # Set to 0 only for plain-HTTP testing on localhost.
+      DEMATO_SESSION_SECURE: ${DEMATO_SESSION_SECURE:-1}
+      FSM_OUTBOX_WEBHOOK_URL: ${FSM_OUTBOX_WEBHOOK_URL:-}
+      FSM_OUTBOX_WEBHOOK_TOKEN: ${FSM_OUTBOX_WEBHOOK_TOKEN:-}
+      FSM_OUTBOX_WEBHOOK_SECRET: ${FSM_OUTBOX_WEBHOOK_SECRET:-}
+      FSM_OUTBOX_MODE: ${FSM_OUTBOX_MODE:-}
+    volumes:
+      - ./auth.yaml:/etc/fsm/auth.yaml:ro
+      # Edit the YAML files and restart `app` to change the machines.
+      - ./machines:/etc/fsm/machines:ro
+    ports:
+      # Put a TLS terminating reverse proxy in front.
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  redisdata:

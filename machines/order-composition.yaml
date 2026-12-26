@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=../schema/machine.schema.json
+# A customer order made of several domain orders. Its state is derived from them.
+machine: order-composition
+title: Order composition
+initial: entered
+
+fields:
+  customer: { type: string, required: true, min: 1, max: 200 }
+
+states:
+  entered: {}
+  in_progress: {}
+  held: { tone: warn }
+  failed: { tone: bad }
+  cancelled: { terminal: true }
+  completed:
+    terminal: true
+    tone: good
+    # Entering `completed` creates the resulting service.
+    spawn:
+      - machine: service
+        copy: [customer]
+
+# First matching rule wins: the most severe situation comes first.
+rollup:
+  - { to: failed, children: order, any: [failed] }
+  - { to: held, children: order, any: [held] }
+  - { to: completed, children: order, all: [completed] }
+  - { to: cancelled, children: order, all: [cancelled] }
+  - { to: completed, children: order, all: [completed, cancelled] }
+  - { to: in_progress, children: order, any: [submitted, in_progress, cancel_requested, completed] }

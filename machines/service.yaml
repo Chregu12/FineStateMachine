@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=../schema/machine.schema.json
+machine: service
+title: Service
+initial: active
+
+fields:
+  customer: { type: string }
+
+states:
+  active: { tone: good }
+  retired: { terminal: true }
+
+transitions:
+  - { event: retire, from: active, to: retired, require: [reason] }

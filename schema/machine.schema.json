@@ -1,0 +1,843 @@
+{
+  "$defs": {
+    "Condition": {
+      "additionalProperties": false,
+      "description": "Either a comparison (`field`, `op`, `value`), a registered guard (`call`,\n`with`) or one of `any`, `all`, `not`.",
+      "properties": {
+        "all": {
+          "description": "All of these hold.",
+          "items": {
+            "$ref": "#/$defs/Condition"
+          },
+          "type": "array"
+        },
+        "any": {
+          "description": "At least one of these holds.",
+          "items": {
+            "$ref": "#/$defs/Condition"
+          },
+          "type": "array"
+        },
+        "call": {
+          "description": "Name of a registered guard.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "field": {
+          "description": "Context field to look at.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "not": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Condition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "This does not hold."
+        },
+        "op": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Op"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How to compare; needs `field`."
+        },
+        "value": {
+          "description": "What to compare with."
+        },
+        "value_field": {
+          "description": "Compare with another context field instead of `value`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "with": {
+          "additionalProperties": true,
+          "description": "Parameters for `call`.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "EffectSpec": {
+      "additionalProperties": false,
+      "description": "Calls another system after the transition was stored.",
+      "properties": {
+        "attempts": {
+          "default": 10,
+          "description": "Attempts before giving up.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "call": {
+          "description": "Name of a registered or configured effect.",
+          "type": "string"
+        },
+        "failure": {
+          "default": null,
+          "description": "Event sent with `reason` when the effect finally failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "success": {
+          "default": null,
+          "description": "Event sent with the result; it must leave the target state.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "with": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Parameters, available as `call.with`.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "call"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Why an event is refused.",
+      "oneOf": [
+        {
+          "const": "forbidden",
+          "description": "The role may not send the event (HTTP 403).",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Not possible in this state, or no condition holds (HTTP 409).",
+          "type": "string"
+        },
+        {
+          "const": "invalid",
+          "description": "Data is missing or wrong (HTTP 422).",
+          "type": "string"
+        }
+      ]
+    },
+    "Field": {
+      "additionalProperties": false,
+      "description": "One entry of the context.",
+      "properties": {
+        "check": {
+          "default": null,
+          "description": "Registered field check that must accept the value as well.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "internal": {
+          "default": false,
+          "description": "Written by transitions and `spawn` only, never by whoever creates the\ninstance.",
+          "type": "boolean"
+        },
+        "max": {
+          "default": null,
+          "description": "Upper bound, see `min`.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min": {
+          "default": null,
+          "description": "Bounds the value of numbers and the length of strings and arrays.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "one_of": {
+          "default": [],
+          "description": "The only values allowed.",
+          "items": true,
+          "type": "array"
+        },
+        "required": {
+          "default": false,
+          "description": "Must be given when creating an instance.",
+          "type": "boolean"
+        },
+        "type": {
+          "$ref": "#/$defs/FieldType",
+          "description": "Type of the value."
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "FieldType": {
+      "description": "Type of a context field.",
+      "oneOf": [
+        {
+          "const": "string",
+          "description": "Text; `min` and `max` count characters.",
+          "type": "string"
+        },
+        {
+          "const": "integer",
+          "description": "Whole number.",
+          "type": "string"
+        },
+        {
+          "const": "number",
+          "description": "Any number.",
+          "type": "string"
+        },
+        {
+          "const": "boolean",
+          "description": "`true` or `false`.",
+          "type": "string"
+        },
+        {
+          "const": "object",
+          "description": "JSON object, not checked further.",
+          "type": "string"
+        },
+        {
+          "const": "array",
+          "description": "JSON array; `min` and `max` count entries.",
+          "type": "string"
+        }
+      ]
+    },
+    "FunctionCall": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "properties": {
+            "call": {
+              "type": "string"
+            },
+            "with": {
+              "additionalProperties": true,
+              "default": {},
+              "type": "object"
+            }
+          },
+          "required": [
+            "call"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "A registered function: its name, or `{ call, with }` to pass parameters."
+    },
+    "Names": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "A single name or a list of names."
+    },
+    "NewInstance": {
+      "additionalProperties": false,
+      "description": "An instance to create, with optional children.",
+      "properties": {
+        "children": {
+          "default": [],
+          "description": "Children to create below it.",
+          "items": {
+            "$ref": "#/$defs/NewInstance"
+          },
+          "type": "array"
+        },
+        "context": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Its data; must fit `fields`.",
+          "type": "object"
+        },
+        "machine": {
+          "description": "Name of the machine.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "machine"
+      ],
+      "type": "object"
+    },
+    "Op": {
+      "description": "Comparison in a condition. `gt` and the like compare numbers, or strings\nsuch as timestamps; anything else does not hold.",
+      "oneOf": [
+        {
+          "const": "eq",
+          "description": "Equal.",
+          "type": "string"
+        },
+        {
+          "const": "ne",
+          "description": "Not equal; also true if the field is absent.",
+          "type": "string"
+        },
+        {
+          "const": "gt",
+          "description": "Greater than.",
+          "type": "string"
+        },
+        {
+          "const": "gte",
+          "description": "Greater than or equal.",
+          "type": "string"
+        },
+        {
+          "const": "lt",
+          "description": "Less than.",
+          "type": "string"
+        },
+        {
+          "const": "lte",
+          "description": "Less than or equal.",
+          "type": "string"
+        },
+        {
+          "const": "in",
+          "description": "The value is a list and contains the field.",
+          "type": "string"
+        },
+        {
+          "const": "not_in",
+          "description": "The value is a list and does not contain the field.",
+          "type": "string"
+        },
+        {
+          "const": "contains",
+          "description": "The field, a list or a string, contains the value.",
+          "type": "string"
+        },
+        {
+          "const": "exists",
+          "description": "The field is set.",
+          "type": "string"
+        },
+        {
+          "const": "missing",
+          "description": "The field is not set.",
+          "type": "string"
+        }
+      ]
+    },
+    "Rollup": {
+      "additionalProperties": false,
+      "description": "Moves an instance according to the states of its children.",
+      "properties": {
+        "all": {
+          "default": [],
+          "description": "Every child is in one of these states.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "any": {
+          "default": [],
+          "description": "At least one child is in one of these states.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "children": {
+          "default": null,
+          "description": "Only consider children of this machine.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "from": {
+          "default": [],
+          "description": "Own states the rule applies to; empty means every non-terminal state.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "to": {
+          "description": "State to take over.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "to"
+      ],
+      "type": "object"
+    },
+    "Scenario": {
+      "additionalProperties": false,
+      "description": "An example run of a machine with the expected results.",
+      "properties": {
+        "children": {
+          "default": [],
+          "description": "Children created with it.",
+          "items": {
+            "$ref": "#/$defs/NewInstance"
+          },
+          "type": "array"
+        },
+        "context": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Data of the new instance.",
+          "type": "object"
+        },
+        "name": {
+          "description": "What the test shows; printed if it fails.",
+          "type": "string"
+        },
+        "steps": {
+          "description": "Run in order; the first difference fails the test.",
+          "items": {
+            "$ref": "#/$defs/Step"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "steps"
+      ],
+      "type": "object"
+    },
+    "Spawn": {
+      "additionalProperties": false,
+      "description": "A child created automatically.",
+      "properties": {
+        "context": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Fixed context values of the child.",
+          "type": "object"
+        },
+        "copy": {
+          "default": [],
+          "description": "Context fields copied from the parent.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "machine": {
+          "description": "Machine of the child.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "machine"
+      ],
+      "type": "object"
+    },
+    "State": {
+      "additionalProperties": false,
+      "description": "A state and what happens on entering it.",
+      "properties": {
+        "spawn": {
+          "default": [],
+          "description": "Child instances created when this state is entered.",
+          "items": {
+            "$ref": "#/$defs/Spawn"
+          },
+          "type": "array"
+        },
+        "terminal": {
+          "default": false,
+          "description": "Final: no event leaves this state.",
+          "type": "boolean"
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timeout"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Event sent automatically if the state is not left in time."
+        },
+        "tone": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tone"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Color in the UI."
+        }
+      },
+      "type": "object"
+    },
+    "Step": {
+      "additionalProperties": false,
+      "description": "Sends an event (or lets the timeout pass) and checks the result. Without\neither it only checks.",
+      "properties": {
+        "as": {
+          "$ref": "#/$defs/Names",
+          "default": [
+            "admin"
+          ],
+          "description": "Role(s) of the sender."
+        },
+        "at": {
+          "default": null,
+          "description": "Descendant to address, `task` or `task#2`; default: the root.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "data": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Data sent with the event.",
+          "type": "object"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ErrorKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The event must be refused like this; the state then stays."
+        },
+        "event": {
+          "default": null,
+          "description": "Event to send.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expect": {
+          "default": null,
+          "description": "Expected state afterwards.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expect_context": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Expected context values; `null` means the field is absent.",
+          "type": "object"
+        },
+        "expect_effect": {
+          "default": null,
+          "description": "Effect the step must have triggered. Tests never run effects; send\ntheir result as the next event.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout": {
+          "default": false,
+          "description": "Let the state's timeout pass instead of sending an event.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "Timeout": {
+      "additionalProperties": false,
+      "description": "Limits the time in a state.",
+      "properties": {
+        "after": {
+          "description": "A number with unit: `45s`, `30m`, `12h`, `3d`.",
+          "type": "string"
+        },
+        "event": {
+          "description": "Sent by the server as `timer`; needs a transition from this state.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "after",
+        "event"
+      ],
+      "type": "object"
+    },
+    "Tone": {
+      "description": "Color of a state in the UI; has no other effect.",
+      "oneOf": [
+        {
+          "const": "good",
+          "description": "Green.",
+          "type": "string"
+        },
+        {
+          "const": "warn",
+          "description": "Yellow.",
+          "type": "string"
+        },
+        {
+          "const": "bad",
+          "description": "Red.",
+          "type": "string"
+        }
+      ]
+    },
+    "Transition": {
+      "additionalProperties": false,
+      "description": "An event that leads from one state to another.",
+      "properties": {
+        "auto": {
+          "default": false,
+          "description": "Taken by the system as soon as the guard holds.",
+          "type": "boolean"
+        },
+        "children_event": {
+          "default": null,
+          "description": "Event forwarded to every child that accepts it in its current state.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effect": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffectSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Work outside this server, started once the transition is stored."
+        },
+        "event": {
+          "description": "Name of the event, used in the URL.",
+          "type": "string"
+        },
+        "from": {
+          "$ref": "#/$defs/Names",
+          "description": "State names; `*` means every non-terminal state."
+        },
+        "increment": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "default": {},
+          "description": "Numbers added to context fields; a missing field counts as 0.",
+          "type": "object"
+        },
+        "inputs": {
+          "default": [],
+          "description": "Fields that may be written to the context from the event data.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "notify": {
+          "default": null,
+          "description": "Outbox targets for this change; overrides the machine's `notify`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "require": {
+          "default": [],
+          "description": "Event data keys that must be present and not empty.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "roles": {
+          "default": [
+            "operator"
+          ],
+          "description": "Roles allowed to send the event. `admin` may always.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "run": {
+          "default": [],
+          "description": "Registered actions that compute context values, after `set` and\n`increment`.",
+          "items": {
+            "$ref": "#/$defs/FunctionCall"
+          },
+          "type": "array"
+        },
+        "set": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Context values written by the transition: literals, `null` to remove,\nor `$now`, `$actor`, `$data.<key>`, `$context.<field>`.",
+          "type": "object"
+        },
+        "to": {
+          "description": "State afterwards.",
+          "type": "string"
+        },
+        "when": {
+          "default": [],
+          "description": "Guard: all conditions must hold for the context including `inputs`.",
+          "items": {
+            "$ref": "#/$defs/Condition"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "event",
+        "from",
+        "to"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One workflow, the content of a file in the machines directory.",
+  "properties": {
+    "create_roles": {
+      "default": [
+        "integrator"
+      ],
+      "description": "Roles allowed to create instances. `admin` may always.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "fields": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Field"
+      },
+      "default": {},
+      "description": "Schema of the instance context.",
+      "type": "object"
+    },
+    "initial": {
+      "description": "State of a new instance.",
+      "type": "string"
+    },
+    "key": {
+      "default": null,
+      "description": "String field holding a business key, unique per machine and immutable.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "machine": {
+      "description": "Name, used in URLs, event types and other definitions.",
+      "type": "string"
+    },
+    "notify": {
+      "default": null,
+      "description": "Outbox targets for changes of this machine; default: `[default]`.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "renamed_states": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "description": "Old state name → new one. Applied to stored instances at startup.",
+      "type": "object"
+    },
+    "rollup": {
+      "default": [],
+      "description": "Derives this machine's state from its children. First match wins.",
+      "items": {
+        "$ref": "#/$defs/Rollup"
+      },
+      "type": "array"
+    },
+    "states": {
+      "additionalProperties": {
+        "$ref": "#/$defs/State"
+      },
+      "description": "All states by name.",
+      "type": "object"
+    },
+    "tests": {
+      "description": "Scenarios checked by the `validate` command.",
+      "items": {
+        "$ref": "#/$defs/Scenario"
+      },
+      "type": "array",
+      "writeOnly": true
+    },
+    "title": {
+      "default": null,
+      "description": "Name for people; default: `machine`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "transitions": {
+      "default": [],
+      "description": "What can happen. For the same `event` and `from` the first permitted\ntransition whose `when` holds is taken.",
+      "items": {
+        "$ref": "#/$defs/Transition"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "machine",
+    "initial",
+    "states"
+  ],
+  "title": "Machine",
+  "type": "object"
+}

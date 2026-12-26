@@ -1,0 +1,32 @@
+# Server configuration. Environment variables override these values; secrets
+# (DATABASE_URL, webhook token and signing secret, proxy secret) come from the environment only.
+listen: 127.0.0.1:3000          # FSM_LISTEN
+machines_dir: machines          # FSM_MACHINES_DIR
+
+outbox:
+  # webhook_url: https://events.example.org/fsm   # FSM_OUTBOX_WEBHOOK_URL
+  mode: log                     # FSM_OUTBOX_MODE: webhook | log | off
+  # Further targets that machines name in `notify`. Secrets come from
+  # FSM_TARGET_BILLING_TOKEN and FSM_TARGET_BILLING_SECRET.
+  # targets:
+  #   billing: { type: webhook, url: "https://billing.example.org/fsm" }
+
+retention:                      # a duration such as 30d, or off
+  outbox: 30d                   # delivered events
+  requests: 30d                 # how long a repeated request_id is recognized
+
+auth:
+  mode: open                    # DEMATO_AUTH_MODE: open | local | ldap_bind | trusted_headers
+  # file: auth.yaml             # DEMATO_AUTH_FILE
+
+session:
+  ttl_minutes: 480
+  secure_cookie: false          # true behind TLS
+
+cache:                          # used if REDIS_URL is set
+  ttl: 24h                      # how long results of effects are remembered
+
+# Effects provided by other programs. Secrets come from
+# FSM_EFFECT_CHARGE_CARD_TOKEN and FSM_EFFECT_CHARGE_CARD_SECRET.
+# effects:
+#   charge_card: { type: http, url: "http://127.0.0.1:8000/charge", timeout: 30s }

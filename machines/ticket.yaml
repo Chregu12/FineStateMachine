@@ -1,0 +1,93 @@
+# yaml-language-server: $schema=../schema/machine.schema.json
+# A second, independent example: a support ticket with its own roles, guards,
+# a business key, a counter with automatic escalation and tests.
+machine: ticket
+title: Support ticket
+initial: open
+create_roles: [operator, integrator]
+key: number
+
+fields:
+  number: { type: string, max: 40 }
+  subject: { type: string, required: true, min: 3, max: 200 }
+  priority: { type: string, one_of: [low, normal, high] }
+  estimate_hours: { type: number, min: 0 }
+  rejections: { type: integer, internal: true }
+  closed_at: { type: string, internal: true }
+  closed_by: { type: string, internal: true }
+
+states:
+  open: {}
+  in_progress: {}
+  # Without a decision in time the ticket goes back to work.
+  waiting_approval: { tone: warn, timeout: { after: 3d, event: expire } }
+  escalated: { tone: bad }
+  closed: { terminal: true, tone: good }
+
+transitions:
+  - { event: start, from: open, to: in_progress, inputs: [estimate_hours] }
+  # Fires by itself, before the ticket gets back to work a third time.
+  - event: escalate
+    from: in_progress
+    to: escalated
+    auto: true
+    when: [{ field: rejections, op: gte, value: 3 }]
+  # Expensive tickets need an approval; the first transition whose guard holds wins.
+  - event: finish
+    from: in_progress
+    to: waiting_approval
+    inputs: [estimate_hours]
+    when:
+      - any:
+          - { field: estimate_hours, op: gt, value: 8 }
+          - { field: priority, op: in, value: [high] }
+  - event: finish
+    from: in_progress
+    to: closed
+    inputs: [estimate_hours]
+    set: { closed_at: $now, closed_by: $actor }
+  # No roles: only the timer (or an admin) sends it.
+  - { event: expire, from: waiting_approval, to: in_progress, roles: [] }
+  - event: approve
+    from: waiting_approval
+    to: closed
+    roles: [approver]
+    set: { closed_at: $now, closed_by: $actor }
+  - event: reject
+    from: waiting_approval
+    to: in_progress
+    roles: [approver]
+    require: [reason]
+    increment: { rejections: 1 }
+  - event: close
+    from: "*"
+    to: closed
+    require: [reason]
+    set: { closed_at: $now, closed_by: $actor }
+
+# Checked by `finestatemachine validate`.
+tests:
+  - name: small tickets close directly
+    context: { subject: Printer, estimate_hours: 2 }
+    steps:
+      - { event: start, as: operator, expect: in_progress }
+      - { event: finish, as: operator, expect: closed, expect_context: { closed_by: test } }
+      - { event: start, error: conflict }
+  - name: the estimate sent with the event counts
+    context: { subject: Printer, estimate_hours: 2 }
+    steps:
+      - { event: start }
+      - { event: finish, data: { estimate_hours: 20 }, expect: waiting_approval }
+      - { event: approve, as: operator, error: forbidden, expect: waiting_approval }
+      - { timeout: true, expect: in_progress }
+  - name: the third rejection escalates
+    context: { subject: Printer, priority: high }
+    steps:
+      - { event: start }
+      - { event: finish, expect: waiting_approval }
+      - { event: reject, as: approver, error: invalid }
+      - { event: reject, as: approver, data: { reason: too expensive }, expect: in_progress }
+      - { event: finish }
+      - { event: reject, data: { reason: still }, expect_context: { rejections: 2 } }
+      - { event: finish }
+      - { event: reject, data: { reason: again }, expect: escalated }

@@ -1,0 +1,57 @@
+# yaml-language-server: $schema=../../../schema/machine.schema.json
+machine: purchase
+title: Purchase
+initial: open
+create_roles: [operator]
+key: number
+
+fields:
+  number: { type: string }
+  email: { type: string, required: true, check: email }
+  quantity: { type: integer, required: true, min: 1 }
+  unit_price: { type: number, required: true, min: 0 }
+  card: { type: string }
+  total: { type: number, internal: true }
+  receipt: { type: string, internal: true }
+  problem: { type: string, internal: true }
+
+states:
+  open: {}
+  priced: {}
+  paying: { tone: warn }
+  paid: { terminal: true, tone: good }
+  payment_failed: { tone: bad }
+  rejected: { terminal: true }
+
+transitions:
+  - { event: price, from: open, to: priced, run: [calc_total] }
+  - event: pay
+    from: [priced, payment_failed]
+    to: paying
+    when: [{ call: within_limit, with: { limit: 1000 } }]
+    effect: { call: charge_card, success: charged, failure: declined }
+  - { event: pay, from: priced, to: rejected }
+  # Results of the effect; nobody else may send them.
+  - { event: charged, from: paying, to: paid, roles: [], set: { receipt: $data.receipt }, notify: [default, audit] }
+  - { event: declined, from: paying, to: payment_failed, roles: [], set: { problem: $data.reason } }
+
+tests:
+  - name: a purchase is priced and paid
+    context: { email: a@example.org, quantity: 3, unit_price: 20 }
+    steps:
+      - { event: price, as: operator, expect: priced, expect_context: { total: 60 } }
+      - { event: pay, as: operator, expect: paying, expect_effect: charge_card }
+      - { event: charged, as: operator, error: forbidden }
+      - { event: charged, data: { receipt: R-1 }, expect: paid, expect_context: { receipt: R-1 } }
+  - name: a declined payment can be repeated
+    context: { email: a@example.org, quantity: 1, unit_price: 20 }
+    steps:
+      - { event: price }
+      - { event: pay }
+      - { event: declined, data: { reason: no funds }, expect: payment_failed, expect_context: { problem: no funds } }
+      - { event: pay, expect: paying }
+  - name: large purchases are rejected
+    context: { email: a@example.org, quantity: 100, unit_price: 20 }
+    steps:
+      - { event: price }
+      - { event: pay, expect: rejected }

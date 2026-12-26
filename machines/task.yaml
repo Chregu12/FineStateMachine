@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=../schema/machine.schema.json
+# A fulfillment task, driven by the southbound system.
+machine: task
+title: Fulfillment task
+initial: planned
+
+fields:
+  domain: { type: string, required: true }
+
+states:
+  planned: {}
+  in_progress: {}
+  failed: { tone: bad }
+  done: { tone: good }
+  cancelled: { terminal: true }
+
+transitions:
+  - { event: start, from: planned, to: in_progress, roles: [integrator] }
+  - { event: complete, from: in_progress, to: done, roles: [integrator] }
+  - { event: fail, from: [planned, in_progress], to: failed, roles: [integrator], require: [reason] }
+  - { event: retry, from: failed, to: planned }
+  - { event: restart, from: [failed, done, in_progress], to: planned }
+  - { event: cancel, from: "*", to: cancelled }
